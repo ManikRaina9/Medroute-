@@ -1,7 +1,11 @@
-﻿.env
+.env
 node_modules/
 __pycache__/
 *.pyc
 .venv/
 dist/
 *.pem
+*.db
+*.sqlite3
+.pytest_cache/
+
