@@ -7,8 +7,14 @@ from app.models.user import UserRole
 class UserRegister(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=6, description="Password must be at least 6 characters")
-    role: UserRole = Field(..., description="Role must be one of: donor, receiver, ngo, admin")
+    role: UserRole = Field(..., description="Public registration allows only: donor, receiver")
     full_name: Optional[str] = None
+
+
+class NGORegister(BaseModel):
+    email: EmailStr
+    password: str = Field(..., min_length=6, description="Password must be at least 6 characters")
+    full_name: str = Field(..., min_length=1, max_length=255, description="NGO organization name")
 
 
 class UserLogin(BaseModel):
@@ -22,6 +28,7 @@ class UserResponse(BaseModel):
     id: int
     email: EmailStr
     role: str
+    is_verified: bool
     full_name: Optional[str] = None
     created_at: datetime
 
@@ -31,6 +38,7 @@ class Token(BaseModel):
     token_type: str = "bearer"
     role: str
     user_id: int
+    is_verified: bool
 
 
 class TokenPayload(BaseModel):

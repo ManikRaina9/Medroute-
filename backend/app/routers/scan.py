@@ -1,4 +1,9 @@
+import time
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models.scan_log import ScanLog
 from app.models.user import User, UserRole
 from app.auth.dependencies import require_role
 from app.schemas.scan import ScanResponse
@@ -20,12 +25,10 @@ ALLOWED_CONTENT_TYPES = {
 @router.post("/scan", response_model=ScanResponse, status_code=status.HTTP_200_OK)
 async def scan_medicine_strip(
     file: UploadFile = File(...),
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_role(UserRole.DONOR)),
 ):
-    """Scan medicine strip photo, extract text via AWS Textract, and deterministically parse details.
-    
-    Access restricted to authenticated users with the 'donor' role.
-    """
+    """Scan medicine strip photo via AWS Textract, parse details, and log to scan_log."""
     content_type = file.content_type or ""
     filename = (file.filename or "").lower()
     is_image_ext = any(
@@ -46,6 +49,7 @@ async def scan_medicine_strip(
             detail="Uploaded file is empty",
         )
 
+    start_time = time.perf_counter()
     try:
         lines = extract_text_from_image(image_bytes)
     except Exception as e:
@@ -55,6 +59,18 @@ async def scan_medicine_strip(
         )
 
     parsed = parse_medicine_strip(lines)
+    latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+
+    scan_log = ScanLog(
+        user_id=current_user.id,
+        parsed_name=parsed["name"],
+        parsed_strength=parsed["strength"],
+        parsed_expiry=parsed["expiry"],
+        is_expired=parsed["is_expired"],
+        latency_ms=latency_ms,
+    )
+    db.add(scan_log)
+    db.commit()
 
     return ScanResponse(
         name=parsed["name"],

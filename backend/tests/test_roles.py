@@ -1,111 +1,148 @@
 import pytest
+from app.seed_admin import seed_admin_user
 
 
-def get_token_for_user(client, email: str, role: str) -> str:
-    """Helper to register and login a user, returning the access token."""
-    client.post(
-        "/register",
-        json={
-            "email": email,
-            "password": "password123",
-            "role": role,
-            "full_name": f"{role.capitalize()} Test User",
-        },
-    )
+def get_token_for_user(client, db_session, email: str, role: str, verified: bool = True) -> tuple[str, int]:
+    """Helper to create and login a user of any role, returning (token, user_id)."""
+    if role in ("donor", "receiver"):
+        client.post(
+            "/register",
+            json={
+                "email": email,
+                "password": "password123",
+                "role": role,
+                "full_name": f"{role.capitalize()} Test User",
+            },
+        )
+    elif role == "ngo":
+        ngo_res = client.post(
+            "/ngo/register",
+            json={
+                "email": email,
+                "password": "password123",
+                "full_name": "Test NGO",
+            },
+        )
+        if verified:
+            admin = seed_admin_user(
+                db_session, email="role_helper_admin@medroute.gov", password="password123"
+            )
+            admin_token = client.post(
+                "/login", json={"email": admin.email, "password": "password123"}
+            ).json()["access_token"]
+            client.patch(
+                f"/admin/users/{ngo_res.json()['id']}/verify",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+    elif role == "admin":
+        seed_admin_user(db_session, email=email, password="password123")
+
     login_res = client.post(
         "/login",
         json={"email": email, "password": "password123"},
     )
-    return login_res.json()["access_token"]
+    data = login_res.json()
+    return data["access_token"], data["user_id"]
 
 
-def test_wrong_role_request_rejected(client):
-    """Test that requests from users with wrong roles are rejected with 403 Forbidden."""
-    # Register and login as a donor
-    donor_token = get_token_for_user(client, "donor@example.com", "donor")
-    headers = {"Authorization": f"Bearer {donor_token}"}
-
-    # Donor attempting to access admin-only endpoint
-    admin_res = client.get("/protected/admin-only", headers=headers)
-    assert admin_res.status_code == 403
-    assert "operation not permitted" in admin_res.json()["detail"].lower()
-    assert "admin" in admin_res.json()["detail"].lower()
-
-    # Donor attempting to access ngo-only endpoint
-    ngo_res = client.get("/protected/ngo-only", headers=headers)
-    assert ngo_res.status_code == 403
-    assert "operation not permitted" in ngo_res.json()["detail"].lower()
-    assert "ngo" in ngo_res.json()["detail"].lower()
+def test_protected_demo_routes_removed(client, db_session):
+    """Verify the /protected/* demo routes have been removed."""
+    admin_token, _ = get_token_for_user(client, db_session, "admin_rm@medroute.gov", "admin")
+    res = client.get("/protected/admin-only", headers={"Authorization": f"Bearer {admin_token}"})
+    assert res.status_code == 404
 
 
-def test_correct_role_request_accepted(client):
-    """Test that users with the expected role are granted access with 200 OK."""
-    # Admin access
-    admin_token = get_token_for_user(client, "admin@medroute.gov", "admin")
-    admin_res = client.get(
-        "/protected/admin-only",
+def test_wrong_role_requests_rejected(client, db_session):
+    """Requests from users with wrong roles are rejected with 403 Forbidden."""
+    donor_token, _ = get_token_for_user(client, db_session, "donor@example.com", "donor")
+    receiver_token, _ = get_token_for_user(client, db_session, "receiver@example.com", "receiver")
+    ngo_token, ngo_id = get_token_for_user(client, db_session, "ngo@example.com", "ngo", verified=True)
+
+    # Donor attempting admin-only endpoints
+    assert client.get("/donations/all", headers={"Authorization": f"Bearer {donor_token}"}).status_code == 403
+    assert client.patch(f"/admin/users/{ngo_id}/verify", headers={"Authorization": f"Bearer {donor_token}"}).status_code == 403
+    assert client.get("/stats/impact", headers={"Authorization": f"Bearer {donor_token}"}).status_code == 403
+
+    # Receiver attempting donor-only / admin-only endpoints
+    assert client.get("/stats/impact", headers={"Authorization": f"Bearer {receiver_token}"}).status_code == 403
+    assert client.get("/donations/all", headers={"Authorization": f"Bearer {receiver_token}"}).status_code == 403
+
+    # NGO attempting admin-only endpoint
+    assert client.get("/donations/all", headers={"Authorization": f"Bearer {ngo_token}"}).status_code == 403
+    assert client.patch(f"/admin/users/{ngo_id}/verify", headers={"Authorization": f"Bearer {ngo_token}"}).status_code == 403
+
+
+def test_unverified_ngo_cannot_claim_pickup_deliver_or_reject(client, db_session):
+    """Unverified NGO accounts are blocked from claim, pickup, deliver, and reject until verified."""
+    donor_token, _ = get_token_for_user(client, db_session, "donor_uv@medroute.org", "donor")
+    receiver_token, _ = get_token_for_user(client, db_session, "recv_uv@medroute.org", "receiver")
+    unverified_ngo_token, unverified_ngo_id = get_token_for_user(
+        client, db_session, "ngo_unverified@aid.org", "ngo", verified=False
+    )
+    admin_token, _ = get_token_for_user(client, db_session, "admin_uv@medroute.gov", "admin")
+
+    d1_id = client.post(
+        "/donations",
+        json={
+            "name": "Paracetamol",
+            "strength": "500mg",
+            "expiry": "2028-12-31",
+            "quantity": 10,
+            "pickup_location": "Clinic 1",
+        },
+        headers={"Authorization": f"Bearer {donor_token}"},
+    ).json()["id"]
+
+    # Unverified NGO cannot claim
+    res_claim = client.post(
+        f"/donations/{d1_id}/claim",
+        headers={"Authorization": f"Bearer {unverified_ngo_token}"},
+    )
+    assert res_claim.status_code == 403
+    assert "not verified" in res_claim.json()["detail"].lower()
+
+    # Receiver claims it instead
+    assert client.post(
+        f"/donations/{d1_id}/claim",
+        headers={"Authorization": f"Bearer {receiver_token}"},
+    ).status_code == 200
+
+    # Unverified NGO cannot pickup or reject
+    res_pickup = client.post(
+        f"/donations/{d1_id}/pickup",
+        headers={"Authorization": f"Bearer {unverified_ngo_token}"},
+    )
+    assert res_pickup.status_code == 403
+    assert "not verified" in res_pickup.json()["detail"].lower()
+
+    res_reject = client.post(
+        f"/donations/{d1_id}/reject",
+        json={"reason": "Damaged seal"},
+        headers={"Authorization": f"Bearer {unverified_ngo_token}"},
+    )
+    assert res_reject.status_code == 403
+
+    # Admin verifies the NGO
+    verify_res = client.patch(
+        f"/admin/users/{unverified_ngo_id}/verify",
         headers={"Authorization": f"Bearer {admin_token}"},
     )
-    assert admin_res.status_code == 200
-    assert admin_res.json()["message"] == "Admin access granted"
+    assert verify_res.status_code == 200
+    assert verify_res.json()["is_verified"] is True
 
-    # NGO access
-    ngo_token = get_token_for_user(client, "ngo@aid.org", "ngo")
-    ngo_res = client.get(
-        "/protected/ngo-only",
-        headers={"Authorization": f"Bearer {ngo_token}"},
-    )
-    assert ngo_res.status_code == 200
-    assert ngo_res.json()["message"] == "NGO access granted"
-
-    # Donor access
-    donor_token = get_token_for_user(client, "donor2@medroute.org", "donor")
-    donor_res = client.get(
-        "/protected/donor-only",
-        headers={"Authorization": f"Bearer {donor_token}"},
-    )
-    assert donor_res.status_code == 200
-    assert donor_res.json()["message"] == "Donor access granted"
-
-    # Receiver access
-    receiver_token = get_token_for_user(client, "receiver@medroute.org", "receiver")
-    receiver_res = client.get(
-        "/protected/receiver-only",
-        headers={"Authorization": f"Bearer {receiver_token}"},
-    )
-    assert receiver_res.status_code == 200
-    assert receiver_res.json()["message"] == "Receiver access granted"
+    # Now the verified NGO CAN pickup and deliver
+    assert client.post(
+        f"/donations/{d1_id}/pickup",
+        headers={"Authorization": f"Bearer {unverified_ngo_token}"},
+    ).status_code == 200
+    assert client.post(
+        f"/donations/{d1_id}/deliver",
+        headers={"Authorization": f"Bearer {unverified_ngo_token}"},
+    ).status_code == 200
 
 
-def test_multi_role_endpoint(client):
-    """Test endpoints that allow multiple roles (e.g. ngo or admin)."""
-    admin_token = get_token_for_user(client, "admin_multi@example.com", "admin")
-    ngo_token = get_token_for_user(client, "ngo_multi@example.com", "ngo")
-    donor_token = get_token_for_user(client, "donor_multi@example.com", "donor")
-    receiver_token = get_token_for_user(client, "receiver_multi@example.com", "receiver")
-
-    # Both NGO and Admin should succeed
-    res_admin = client.get("/protected/ngo-or-admin", headers={"Authorization": f"Bearer {admin_token}"})
-    assert res_admin.status_code == 200
-
-    res_ngo = client.get("/protected/ngo-or-admin", headers={"Authorization": f"Bearer {ngo_token}"})
-    assert res_ngo.status_code == 200
-
-    # Donor and Receiver should be rejected with 403
-    res_donor = client.get("/protected/ngo-or-admin", headers={"Authorization": f"Bearer {donor_token}"})
-    assert res_donor.status_code == 403
-
-    res_receiver = client.get("/protected/ngo-or-admin", headers={"Authorization": f"Bearer {receiver_token}"})
-    assert res_receiver.status_code == 403
-
-
-def test_unauthenticated_request_rejected(client):
-    """Test that requests without authentication token are rejected with 401 or 403."""
-    res = client.get("/protected/admin-only")
-    assert res.status_code in [401, 403]
-
-
-def test_invalid_token_rejected(client):
-    """Test that requests with an invalid Bearer token are rejected with 401."""
-    res = client.get("/protected/admin-only", headers={"Authorization": "Bearer invalid.jwt.token"})
-    assert res.status_code == 401
+def test_unauthenticated_and_invalid_token_rejected(client):
+    """Requests without valid authentication tokens are rejected."""
+    assert client.get("/donations/all").status_code in [401, 403]
+    assert client.get("/stats/impact").status_code in [401, 403]
+    assert client.get("/donations/all", headers={"Authorization": "Bearer invalid.jwt.token"}).status_code == 401

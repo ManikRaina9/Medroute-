@@ -1,5 +1,5 @@
 from app.auth.security import hash_password, verify_password, create_access_token, decode_access_token
-from app.auth.dependencies import get_current_user, require_role, RoleChecker
+from app.auth.dependencies import get_current_user, require_role, require_verified_role, RoleChecker
 
 __all__ = [
     "hash_password",
@@ -8,5 +8,6 @@ __all__ = [
     "decode_access_token",
     "get_current_user",
     "require_role",
+    "require_verified_role",
     "RoleChecker",
 ]

@@ -1,24 +1,35 @@
 from unittest.mock import patch
-import io
 import pytest
+from app.models.scan_log import ScanLog
+from app.seed_admin import seed_admin_user
 
 
-def get_token(client, email: str, role: str) -> str:
-    """Helper to register and login a user and return the JWT access token."""
-    client.post(
-        "/register",
-        json={
-            "email": email,
-            "password": "password123",
-            "role": role,
-            "full_name": f"{role.capitalize()} User",
-        },
-    )
+def get_token(client, db_session, email: str, role: str) -> tuple[str, int]:
+    """Helper to create and login a user and return (JWT access token, user_id)."""
+    if role in ("donor", "receiver"):
+        client.post(
+            "/register",
+            json={
+                "email": email,
+                "password": "password123",
+                "role": role,
+                "full_name": f"{role.capitalize()} User",
+            },
+        )
+    elif role == "ngo":
+        client.post(
+            "/ngo/register",
+            json={"email": email, "password": "password123", "full_name": "NGO User"},
+        )
+    elif role == "admin":
+        seed_admin_user(db_session, email=email, password="password123")
+
     login_res = client.post(
         "/login",
         json={"email": email, "password": "password123"},
     )
-    return login_res.json()["access_token"]
+    data = login_res.json()
+    return data["access_token"], data["user_id"]
 
 
 def create_fake_image_bytes() -> bytes:
@@ -26,9 +37,9 @@ def create_fake_image_bytes() -> bytes:
     return b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00\xff\xdb\x00C\x00fakeimagepayload"
 
 
-def test_scan_donor_success_mocked_textract(client):
-    """Test successful POST /scan by a donor with mocked Textract."""
-    donor_token = get_token(client, "donor_scan@medroute.org", "donor")
+def test_scan_donor_success_mocked_textract_and_scan_log(client, db_session):
+    """Test POST /scan by a donor with mocked Textract writes a scan_log record."""
+    donor_token, donor_id = get_token(client, db_session, "donor_scan@medroute.org", "donor")
     headers = {"Authorization": f"Bearer {donor_token}"}
 
     fake_textract_lines = [
@@ -52,10 +63,21 @@ def test_scan_donor_success_mocked_textract(client):
         assert data["is_expired"] is False
         mock_extract.assert_called_once_with(fake_image)
 
+    logs = db_session.query(ScanLog).all()
+    assert len(logs) == 1
+    log = logs[0]
+    assert log.user_id == donor_id
+    assert log.parsed_name == "PARACETAMOL"
+    assert log.parsed_strength == "500mg"
+    assert log.parsed_expiry == "2027-03-31"
+    assert log.is_expired is False
+    assert log.latency_ms >= 0.0
+    assert log.created_at is not None
 
-def test_scan_expired_medicine(client):
+
+def test_scan_expired_medicine(client, db_session):
     """Test scan detects expired medicine and sets is_expired to True."""
-    donor_token = get_token(client, "donor_expired@medroute.org", "donor")
+    donor_token, _ = get_token(client, db_session, "donor_expired@medroute.org", "donor")
     headers = {"Authorization": f"Bearer {donor_token}"}
 
     fake_textract_lines = [
@@ -75,9 +97,9 @@ def test_scan_expired_medicine(client):
         assert data["is_expired"] is True
 
 
-def test_scan_unclear_fields_return_not_found(client):
+def test_scan_unclear_fields_return_not_found(client, db_session):
     """Test that when medicine fields are not clearly printed, NOT_FOUND is returned."""
-    donor_token = get_token(client, "donor_unclear@medroute.org", "donor")
+    donor_token, _ = get_token(client, db_session, "donor_unclear@medroute.org", "donor")
     headers = {"Authorization": f"Bearer {donor_token}"}
 
     fake_textract_lines = [
@@ -97,9 +119,9 @@ def test_scan_unclear_fields_return_not_found(client):
         assert data["is_expired"] is False
 
 
-def test_scan_boto3_textract_client_mock(client):
+def test_scan_boto3_textract_client_mock(client, db_session):
     """Verify boto3 Textract client detect_document_text call contract is correctly structured."""
-    donor_token = get_token(client, "donor_boto3@medroute.org", "donor")
+    donor_token, _ = get_token(client, db_session, "donor_boto3@medroute.org", "donor")
     headers = {"Authorization": f"Bearer {donor_token}"}
 
     mock_textract_response = {
@@ -128,9 +150,9 @@ def test_scan_boto3_textract_client_mock(client):
 
 
 @pytest.mark.parametrize("wrong_role", ["receiver", "ngo", "admin"])
-def test_scan_wrong_roles_rejected(client, wrong_role):
+def test_scan_wrong_roles_rejected(client, db_session, wrong_role):
     """Test that users with non-donor roles (receiver, ngo, admin) receive 403 Forbidden."""
-    token = get_token(client, f"user_{wrong_role}@medroute.org", wrong_role)
+    token, _ = get_token(client, db_session, f"user_{wrong_role}@medroute.org", wrong_role)
     headers = {"Authorization": f"Bearer {token}"}
 
     files = {"file": ("strip.jpg", create_fake_image_bytes(), "image/jpeg")}
@@ -149,9 +171,9 @@ def test_scan_unauthenticated_rejected(client):
     assert response.status_code in [401, 403]
 
 
-def test_scan_invalid_file_type_rejected(client):
+def test_scan_invalid_file_type_rejected(client, db_session):
     """Test that non-image file uploads are rejected with 400 Bad Request."""
-    donor_token = get_token(client, "donor_filetype@medroute.org", "donor")
+    donor_token, _ = get_token(client, db_session, "donor_filetype@medroute.org", "donor")
     headers = {"Authorization": f"Bearer {donor_token}"}
 
     files = {"file": ("document.txt", b"plain text content", "text/plain")}
@@ -161,9 +183,9 @@ def test_scan_invalid_file_type_rejected(client):
     assert "must be an image" in response.json()["detail"].lower()
 
 
-def test_scan_empty_file_rejected(client):
+def test_scan_empty_file_rejected(client, db_session):
     """Test that empty file uploads are rejected with 400 Bad Request."""
-    donor_token = get_token(client, "donor_empty@medroute.org", "donor")
+    donor_token, _ = get_token(client, db_session, "donor_empty@medroute.org", "donor")
     headers = {"Authorization": f"Bearer {donor_token}"}
 
     files = {"file": ("empty.jpg", b"", "image/jpeg")}
@@ -173,9 +195,9 @@ def test_scan_empty_file_rejected(client):
     assert "empty" in response.json()["detail"].lower()
 
 
-def test_scan_textract_error_handled(client):
+def test_scan_textract_error_handled(client, db_session):
     """Test that errors from AWS Textract return 502 Bad Gateway."""
-    donor_token = get_token(client, "donor_error@medroute.org", "donor")
+    donor_token, _ = get_token(client, db_session, "donor_error@medroute.org", "donor")
     headers = {"Authorization": f"Bearer {donor_token}"}
 
     files = {"file": ("strip.jpg", create_fake_image_bytes(), "image/jpeg")}

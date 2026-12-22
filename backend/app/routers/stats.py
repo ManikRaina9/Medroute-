@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session, joinedload
 
@@ -10,13 +10,6 @@ from app.auth.dependencies import require_role
 from app.services.parser import check_is_expired
 
 router = APIRouter(prefix="/stats", tags=["Stats"])
-
-
-def _parse_iso_date(value: str):
-    try:
-        return datetime.strptime(value, "%Y-%m-%d").date()
-    except Exception:
-        return None
 
 
 @router.get("/impact", response_model=ImpactStatsResponse)
@@ -55,7 +48,6 @@ def get_impact_stats(
 
         if d.status == DonationStatus.DELIVERED.value:
             delivered += 1
-            # Determine delivery date from status_history if present, else updated_at/today
             delivery_date = today
             for entry in reversed(d.status_history or []):
                 if entry.to_status == DonationStatus.DELIVERED.value and entry.changed_at:
@@ -65,8 +57,7 @@ def get_impact_stats(
                 if d.updated_at:
                     delivery_date = d.updated_at.date()
 
-            exp_date = _parse_iso_date(expiry_str) if expiry_str else None
-            if exp_date is not None and exp_date >= delivery_date:
+            if expiry_str and not check_is_expired(expiry_str, reference_date=delivery_date):
                 units_delivered_before_expiry += d.quantity
 
         is_unclaimed = d.claimed_by_id is None

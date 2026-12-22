@@ -11,6 +11,7 @@ class DonationStatus(str, enum.Enum):
     PICKED_UP = "picked_up"
     DELIVERED = "delivered"
     REJECTED = "rejected"
+    CANCELLED = "cancelled"
     EXPIRED = "expired"
 
 

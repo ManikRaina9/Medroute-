@@ -1,18 +1,39 @@
 from unittest.mock import patch
 import pytest
 from app.config import settings
+from app.seed_admin import seed_admin_user
 
 
-def get_token(client, email: str, role: str) -> str:
-    client.post(
-        "/register",
-        json={
-            "email": email,
-            "password": "password123",
-            "role": role,
-            "full_name": f"{role.capitalize()} User",
-        },
-    )
+def get_token(client, db_session, email: str, role: str, verified: bool = True) -> str:
+    if role in ("donor", "receiver"):
+        client.post(
+            "/register",
+            json={
+                "email": email,
+                "password": "password123",
+                "role": role,
+                "full_name": f"{role.capitalize()} User",
+            },
+        )
+    elif role == "ngo":
+        ngo_res = client.post(
+            "/ngo/register",
+            json={"email": email, "password": "password123", "full_name": "Chat NGO"},
+        )
+        if verified:
+            admin = seed_admin_user(
+                db_session, email="chat_helper_admin@medroute.gov", password="password123"
+            )
+            admin_token = client.post(
+                "/login", json={"email": admin.email, "password": "password123"}
+            ).json()["access_token"]
+            client.patch(
+                f"/admin/users/{ngo_res.json()['id']}/verify",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+    elif role == "admin":
+        seed_admin_user(db_session, email=email, password="password123")
+
     login_res = client.post(
         "/login",
         json={"email": email, "password": "password123"},
@@ -27,9 +48,9 @@ def test_chat_requires_authentication(client):
 
 
 @pytest.mark.parametrize("role", ["donor", "receiver", "ngo", "admin"])
-def test_chat_allows_all_logged_in_roles(client, role):
+def test_chat_allows_all_logged_in_roles(client, db_session, role):
     """Any logged-in user regardless of role can access POST /chat."""
-    token = get_token(client, f"chat_{role}@medroute.org", role)
+    token = get_token(client, db_session, f"chat_{role}@medroute.org", role)
     res = client.post(
         "/chat",
         json={"message": "how do I donate medicine?"},
@@ -53,9 +74,9 @@ def test_chat_allows_all_logged_in_roles(client, role):
         "what medicine should I take for my headache",
     ],
 )
-def test_chat_refuses_medical_advice(client, unsafe_query):
+def test_chat_refuses_medical_advice(client, db_session, unsafe_query):
     """Chatbot refuses dosing, diagnosis, and substitution queries and points to a doctor or pharmacist."""
-    token = get_token(client, "chat_safe@medroute.org", "receiver")
+    token = get_token(client, db_session, "chat_safe@medroute.org", "receiver")
     res = client.post(
         "/chat",
         json={"message": unsafe_query},
@@ -69,10 +90,10 @@ def test_chat_refuses_medical_advice(client, unsafe_query):
     assert data["tools_used"] == []
 
 
-def test_chat_find_available_medicines_uses_real_db(client):
-    """Stub provider uses find_available_medicines tool backed by the real database."""
-    donor_token = get_token(client, "donor_chat@medroute.org", "donor")
-    receiver_token = get_token(client, "recv_chat@medroute.org", "receiver")
+def test_chat_find_available_medicines_uses_real_db_and_coarse_location(client, db_session):
+    """Stub provider uses find_available_medicines backed by DB and returns coarse locations."""
+    donor_token = get_token(client, db_session, "donor_chat@medroute.org", "donor")
+    receiver_token = get_token(client, db_session, "recv_chat@medroute.org", "receiver")
 
     client.post(
         "/donations",
@@ -81,7 +102,7 @@ def test_chat_find_available_medicines_uses_real_db(client):
             "strength": "500mg",
             "expiry": "2028-09-30",
             "quantity": 15,
-            "pickup_location": "City Health Hub",
+            "pickup_location": "Flat 7, 99 MG Road, City Health Hub, Pune",
         },
         headers={"Authorization": f"Bearer {donor_token}"},
     )
@@ -96,13 +117,14 @@ def test_chat_find_available_medicines_uses_real_db(client):
     assert "find_available_medicines" in data["tools_used"]
     assert "Metformin" in data["reply"]
     assert "500mg" in data["reply"]
-    assert "City Health Hub" in data["reply"]
+    assert "City Health Hub, Pune" in data["reply"]
+    assert "Flat 7" not in data["reply"]
 
 
-def test_chat_get_donation_status_uses_real_db(client):
+def test_chat_get_donation_status_uses_real_db(client, db_session):
     """Stub provider uses get_donation_status tool backed by the real database."""
-    donor_token = get_token(client, "donor_status_chat@medroute.org", "donor")
-    ngo_token = get_token(client, "ngo_status_chat@medroute.org", "ngo")
+    donor_token = get_token(client, db_session, "donor_status_chat@medroute.org", "donor")
+    ngo_token = get_token(client, db_session, "ngo_status_chat@medroute.org", "ngo", verified=True)
 
     created = client.post(
         "/donations",
@@ -117,10 +139,10 @@ def test_chat_get_donation_status_uses_real_db(client):
     ).json()
     donation_id = created["id"]
 
-    client.post(
+    assert client.post(
         f"/donations/{donation_id}/claim",
         headers={"Authorization": f"Bearer {ngo_token}"},
-    )
+    ).status_code == 200
 
     res = client.post(
         "/chat",
@@ -134,10 +156,10 @@ def test_chat_get_donation_status_uses_real_db(client):
     assert "claimed" in data["reply"]
 
 
-def test_chat_bedrock_provider_mocked(client, monkeypatch):
+def test_chat_bedrock_provider_mocked(client, db_session, monkeypatch):
     """Bedrock provider reads /prompts/chat_system.md and handles tool calls without calling AWS."""
-    donor_token = get_token(client, "donor_bedrock@medroute.org", "donor")
-    receiver_token = get_token(client, "recv_bedrock@medroute.org", "receiver")
+    donor_token = get_token(client, db_session, "donor_bedrock@medroute.org", "donor")
+    receiver_token = get_token(client, db_session, "recv_bedrock@medroute.org", "receiver")
 
     client.post(
         "/donations",
@@ -146,14 +168,13 @@ def test_chat_bedrock_provider_mocked(client, monkeypatch):
             "strength": "10mg",
             "expiry": "2028-04-30",
             "quantity": 12,
-            "pickup_location": "Central Pharmacy",
+            "pickup_location": "12 Oak Street, Central Pharmacy, Delhi",
         },
         headers={"Authorization": f"Bearer {donor_token}"},
     )
 
     monkeypatch.setattr(settings, "CHAT_PROVIDER", "bedrock")
 
-    # Simulate Bedrock asking for toolUse first, then returning final text answer
     first_response = {
         "stopReason": "tool_use",
         "output": {
@@ -178,7 +199,7 @@ def test_chat_bedrock_provider_mocked(client, monkeypatch):
                 "role": "assistant",
                 "content": [
                     {
-                        "text": "Cetirizine 10mg (qty: 12) is currently listed at Central Pharmacy."
+                        "text": "Cetirizine 10mg (qty: 12) is currently listed in Central Pharmacy, Delhi."
                     }
                 ],
             }
@@ -202,21 +223,19 @@ def test_chat_bedrock_provider_mocked(client, monkeypatch):
         assert "Cetirizine" in data["reply"]
         assert mock_client.converse.call_count == 2
 
-        # Verify system prompt from /prompts/chat_system.md was passed
         first_call_kwargs = mock_client.converse.call_args_list[0].kwargs
         system_text = first_call_kwargs["system"][0]["text"]
         assert "MedRoute Assistant" in system_text
         assert "NEVER give medical advice" in system_text
 
-        # Verify toolResult sent in second call contains real DB record
         second_call_messages = mock_client.converse.call_args_list[1].kwargs["messages"]
         tool_result_json = second_call_messages[-1]["content"][0]["toolResult"]["content"][0]["json"]
         assert len(tool_result_json["medicines"]) == 1
         assert tool_result_json["medicines"][0]["name"] == "Cetirizine"
 
 
-def test_openapi_docs_endpoint(client):
-    """Verify FastAPI Swagger /docs and /openapi.json render cleanly with all endpoints."""
+def test_openapi_docs_and_cors_headers(client):
+    """Verify FastAPI /docs, /openapi.json routes (no /protected/*), and CORS headers."""
     docs_res = client.get("/docs")
     assert docs_res.status_code == 200
     assert "swagger" in docs_res.text.lower()
@@ -226,7 +245,9 @@ def test_openapi_docs_endpoint(client):
     paths = openapi_res.json()["paths"]
     for expected_path in [
         "/register",
+        "/ngo/register",
         "/login",
+        "/admin/users/{user_id}/verify",
         "/scan",
         "/donations",
         "/donations/mine",
@@ -235,7 +256,22 @@ def test_openapi_docs_endpoint(client):
         "/donations/{donation_id}/claim",
         "/donations/{donation_id}/pickup",
         "/donations/{donation_id}/deliver",
+        "/donations/{donation_id}/reject",
+        "/donations/{donation_id}/cancel",
         "/stats/impact",
         "/chat",
     ]:
         assert expected_path in paths
+
+    assert not any(p.startswith("/protected") for p in paths)
+
+    # Verify CORS middleware returns Access-Control-Allow-Origin for configured origin
+    cors_res = client.options(
+        "/donations",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert cors_res.status_code == 200
+    assert cors_res.headers.get("access-control-allow-origin") == "http://localhost:5173"

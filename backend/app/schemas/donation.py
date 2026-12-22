@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.models.donation import DonationStatus
 from app.schemas.medicine import MedicineResponse
 
@@ -16,6 +16,22 @@ class DonationCreate(BaseModel):
     notes: Optional[str] = None
     batch_number: Optional[str] = None
     manufacturer: Optional[str] = None
+
+
+class DonationRejectRequest(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def reason_must_not_be_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Rejection reason must not be blank")
+        return stripped
+
+
+class DonationCancelRequest(BaseModel):
+    reason: Optional[str] = Field(default=None, max_length=500)
 
 
 class StatusHistoryResponse(BaseModel):

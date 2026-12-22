@@ -1,11 +1,12 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.database import engine, Base
 import app.models  # Ensures all models are registered with Base.metadata
 from app.routers import (
     auth_router,
-    protected_router,
+    admin_router,
     scan_router,
     donations_router,
     stats_router,
@@ -27,9 +28,19 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Configure CORS from environment variable
+cors_origins = settings.cors_origins_list
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials="*" not in cors_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # Include routers
 app.include_router(auth_router)
-app.include_router(protected_router)
+app.include_router(admin_router)
 app.include_router(scan_router)
 app.include_router(donations_router)
 app.include_router(stats_router)

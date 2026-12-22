@@ -1,5 +1,6 @@
 from app.schemas.user import (
     UserRegister,
+    NGORegister,
     UserLogin,
     UserResponse,
     Token,
@@ -9,6 +10,8 @@ from app.schemas.user import (
 from app.schemas.medicine import MedicineCreate, MedicineResponse
 from app.schemas.donation import (
     DonationCreate,
+    DonationRejectRequest,
+    DonationCancelRequest,
     DonationResponse,
     DonationStatus,
     StatusHistoryResponse,
@@ -19,6 +22,7 @@ from app.schemas.chat import ChatRequest, ChatResponse
 
 __all__ = [
     "UserRegister",
+    "NGORegister",
     "UserLogin",
     "UserResponse",
     "Token",
@@ -27,6 +31,8 @@ __all__ = [
     "MedicineCreate",
     "MedicineResponse",
     "DonationCreate",
+    "DonationRejectRequest",
+    "DonationCancelRequest",
     "DonationResponse",
     "DonationStatus",
     "StatusHistoryResponse",

@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.models.donation import Donation, DonationStatus
 from app.models.medicine import Medicine
 from app.models.user import User, UserRole
+from app.services.location import coarsen_location
 from app.services.parser import check_is_expired
 
 
@@ -38,7 +39,7 @@ def find_available_medicines(
                 "strength": d.medicine.strength if d.medicine else None,
                 "expiry": d.medicine.expiry if d.medicine else None,
                 "quantity": d.quantity,
-                "pickup_location": d.pickup_location,
+                "pickup_location": coarsen_location(d.pickup_location),
             }
         )
 
@@ -72,6 +73,12 @@ def get_donation_status(
                 "error": f"You are not authorized to view donation #{donation_id}.",
             }
 
+        visible_location = (
+            donation.pickup_location
+            if (is_admin or is_involved)
+            else coarsen_location(donation.pickup_location)
+        )
+
         return {
             "found": True,
             "donations": [
@@ -82,7 +89,7 @@ def get_donation_status(
                     "strength": donation.medicine.strength if donation.medicine else None,
                     "expiry": donation.medicine.expiry if donation.medicine else None,
                     "quantity": donation.quantity,
-                    "pickup_location": donation.pickup_location,
+                    "pickup_location": visible_location,
                 }
             ],
         }

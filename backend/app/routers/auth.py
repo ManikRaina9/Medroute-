@@ -2,18 +2,25 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models.user import User
-from app.schemas.user import UserRegister, UserLogin, UserResponse, Token
+from app.models.user import User, UserRole
+from app.schemas.user import NGORegister, UserRegister, UserLogin, UserResponse, Token
 from app.auth.security import hash_password, verify_password, create_access_token
 from app.auth.dependencies import get_current_user
 
 router = APIRouter(tags=["Authentication"])
 
+PUBLIC_ALLOWED_ROLES = {UserRole.DONOR, UserRole.RECEIVER}
+
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def register(user_in: UserRegister, db: Session = Depends(get_db)):
-    """Register a new user with email, password, and role (donor, receiver, ngo, admin)."""
-    # Check if email is already registered
+    """Public registration endpoint accepting only 'donor' and 'receiver' roles."""
+    if user_in.role not in PUBLIC_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration only allows 'donor' and 'receiver' roles",
+        )
+
     existing_user = db.query(User).filter(User.email == user_in.email).first()
     if existing_user:
         raise HTTPException(
@@ -21,19 +28,40 @@ def register(user_in: UserRegister, db: Session = Depends(get_db)):
             detail="Email already registered",
         )
 
-    # Hash the password with bcrypt
-    hashed_pwd = hash_password(user_in.password)
-
     new_user = User(
         email=user_in.email,
-        hashed_password=hashed_pwd,
+        hashed_password=hash_password(user_in.password),
         role=user_in.role.value,
+        is_verified=True,
         full_name=user_in.full_name,
     )
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
     return new_user
+
+
+@router.post("/ngo/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+def register_ngo(ngo_in: NGORegister, db: Session = Depends(get_db)):
+    """Register an NGO account in an unverified state until an admin verifies it."""
+    existing_user = db.query(User).filter(User.email == ngo_in.email).first()
+    if existing_user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email already registered",
+        )
+
+    new_ngo = User(
+        email=ngo_in.email,
+        hashed_password=hash_password(ngo_in.password),
+        role=UserRole.NGO.value,
+        is_verified=False,
+        full_name=ngo_in.full_name.strip(),
+    )
+    db.add(new_ngo)
+    db.commit()
+    db.refresh(new_ngo)
+    return new_ngo
 
 
 @router.post("/login", response_model=Token)
@@ -47,7 +75,6 @@ def login(login_in: UserLogin, db: Session = Depends(get_db)):
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Token payload includes sub (email) and role
     token_payload = {
         "sub": user.email,
         "role": user.role,
@@ -60,6 +87,7 @@ def login(login_in: UserLogin, db: Session = Depends(get_db)):
         token_type="bearer",
         role=user.role,
         user_id=user.id,
+        is_verified=user.is_verified,
     )
 
 

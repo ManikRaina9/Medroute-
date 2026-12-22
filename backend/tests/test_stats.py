@@ -1,22 +1,40 @@
-from datetime import date, datetime, timedelta, timezone
-import pytest
-from app.models.user import User, UserRole
+from datetime import datetime, timezone
 from app.models.medicine import Medicine
 from app.models.donation import Donation, DonationStatus
 from app.models.status_history import StatusHistory
-from app.auth.security import hash_password
+from app.seed_admin import seed_admin_user
 
 
-def get_token(client, email: str, role: str) -> tuple[str, int]:
-    client.post(
-        "/register",
-        json={
-            "email": email,
-            "password": "password123",
-            "role": role,
-            "full_name": f"{role.capitalize()} User",
-        },
-    )
+def get_token(client, db_session, email: str, role: str, verified: bool = True) -> tuple[str, int]:
+    if role in ("donor", "receiver"):
+        client.post(
+            "/register",
+            json={
+                "email": email,
+                "password": "password123",
+                "role": role,
+                "full_name": f"{role.capitalize()} User",
+            },
+        )
+    elif role == "ngo":
+        ngo_res = client.post(
+            "/ngo/register",
+            json={"email": email, "password": "password123", "full_name": "Stats NGO"},
+        )
+        if verified:
+            admin = seed_admin_user(
+                db_session, email="stats_helper_admin@medroute.gov", password="password123"
+            )
+            admin_token = client.post(
+                "/login", json={"email": admin.email, "password": "password123"}
+            ).json()["access_token"]
+            client.patch(
+                f"/admin/users/{ngo_res.json()['id']}/verify",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+    elif role == "admin":
+        seed_admin_user(db_session, email=email, password="password123")
+
     login_res = client.post(
         "/login",
         json={"email": email, "password": "password123"},
@@ -25,12 +43,12 @@ def get_token(client, email: str, role: str) -> tuple[str, int]:
     return data["access_token"], data["user_id"]
 
 
-def test_stats_impact_role_enforcement(client):
+def test_stats_impact_role_enforcement(client, db_session):
     """Only admin and ngo can access GET /stats/impact; donor, receiver, and unauth rejected."""
-    donor_token, _ = get_token(client, "donor_stats@medroute.org", "donor")
-    receiver_token, _ = get_token(client, "recv_stats@medroute.org", "receiver")
-    ngo_token, _ = get_token(client, "ngo_stats@medroute.org", "ngo")
-    admin_token, _ = get_token(client, "admin_stats@medroute.org", "admin")
+    donor_token, _ = get_token(client, db_session, "donor_stats@medroute.org", "donor")
+    receiver_token, _ = get_token(client, db_session, "recv_stats@medroute.org", "receiver")
+    ngo_token, _ = get_token(client, db_session, "ngo_stats@medroute.org", "ngo")
+    admin_token, _ = get_token(client, db_session, "admin_stats@medroute.org", "admin")
 
     assert client.get("/stats/impact").status_code in (401, 403)
     assert client.get("/stats/impact", headers={"Authorization": f"Bearer {donor_token}"}).status_code == 403
@@ -42,9 +60,9 @@ def test_stats_impact_role_enforcement(client):
 
 def test_stats_impact_real_counts(client, db_session):
     """Verify GET /stats/impact computes real counts from the database."""
-    donor_token, donor_id = get_token(client, "donor_s@medroute.org", "donor")
-    ngo_token, ngo_id = get_token(client, "ngo_s@medroute.org", "ngo")
-    admin_token, _ = get_token(client, "admin_s@medroute.org", "admin")
+    donor_token, donor_id = get_token(client, db_session, "donor_s@medroute.org", "donor")
+    ngo_token, ngo_id = get_token(client, db_session, "ngo_s@medroute.org", "ngo", verified=True)
+    admin_token, _ = get_token(client, db_session, "admin_s@medroute.org", "admin")
 
     # 1. Listed unexpired donation (via API)
     res1 = client.post(
@@ -73,7 +91,7 @@ def test_stats_impact_real_counts(client, db_session):
         headers={"Authorization": f"Bearer {donor_token}"},
     )
     d2_id = res2.json()["id"]
-    client.post(f"/donations/{d2_id}/claim", headers={"Authorization": f"Bearer {ngo_token}"})
+    assert client.post(f"/donations/{d2_id}/claim", headers={"Authorization": f"Bearer {ngo_token}"}).status_code == 200
 
     # 3. Delivered before expiry (via API, quantity = 5)
     res3 = client.post(
@@ -88,11 +106,11 @@ def test_stats_impact_real_counts(client, db_session):
         headers={"Authorization": f"Bearer {donor_token}"},
     )
     d3_id = res3.json()["id"]
-    client.post(f"/donations/{d3_id}/claim", headers={"Authorization": f"Bearer {ngo_token}"})
-    client.post(f"/donations/{d3_id}/pickup", headers={"Authorization": f"Bearer {ngo_token}"})
-    client.post(f"/donations/{d3_id}/deliver", headers={"Authorization": f"Bearer {ngo_token}"})
+    assert client.post(f"/donations/{d3_id}/claim", headers={"Authorization": f"Bearer {ngo_token}"}).status_code == 200
+    assert client.post(f"/donations/{d3_id}/pickup", headers={"Authorization": f"Bearer {ngo_token}"}).status_code == 200
+    assert client.post(f"/donations/{d3_id}/deliver", headers={"Authorization": f"Bearer {ngo_token}"}).status_code == 200
 
-    # 4. Seed a donation that was delivered AFTER expiry (quantity = 3; should count in delivered, NOT units_delivered_before_expiry)
+    # 4. Seed a donation that was delivered AFTER expiry (quantity = 3; counted in delivered, NOT units_delivered_before_expiry)
     past_med = Medicine(name="OldMed", strength="100mg", expiry="2020-01-31")
     db_session.add(past_med)
     db_session.flush()
@@ -150,7 +168,7 @@ def test_stats_impact_real_counts(client, db_session):
     stats = stats_res.json()
 
     assert stats["total_donations"] == 6
-    assert stats["claimed"] == 3  # d2 (claimed) + d3 (delivered) + late_delivered (delivered)
-    assert stats["delivered"] == 2  # d3 + late_delivered
-    assert stats["expired_unclaimed"] == 2  # expired_listed + expired_status
-    assert stats["units_delivered_before_expiry"] == 5  # only d3's 5 units
+    assert stats["claimed"] == 3
+    assert stats["delivered"] == 2
+    assert stats["expired_unclaimed"] == 2
+    assert stats["units_delivered_before_expiry"] == 5
